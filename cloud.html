@@ -89,6 +89,23 @@ const isoWeek = d => {
 };
 const todayStr = () => ymd(new Date());
 const fmt1 = n => (Math.round((+n || 0) * 10) / 10).toFixed(1);
+/* ---------- 凍結日／雙週專案 工具 ---------- */
+const frozenSetOf = settings => new Set((settings && settings.frozenDates) || []);
+// 區間內（含頭尾）的有效天數＝扣除凍結日
+const effDays = (from, to, fz) => {
+  if (!from || !to || from > to) return 0; let n = 0;
+  for (let d = parseYmd(from), e = parseYmd(to), i = 0; d <= e && i < 3000; d = addDays(d, 1), i++) if (!fz.has(ymd(d))) n++;
+  return n;
+};
+// 時間流逝比例（%）：已過有效天數（含今天）／區間總有效天數；凍結日不計入已過天數
+const effElapsedPct = (from, to, fz, T = todayStr()) => {
+  const total = effDays(from, to, fz); if (!total || T < from) return 0; if (T > to) return 100;
+  return Math.min(100, (effDays(from, T, fz) / total) * 100);
+};
+const calDays = (from, to) => (from && to && from <= to ? Math.round((parseYmd(to) - parseYmd(from)) / 864e5) + 1 : 0);
+const sortSprints = sprints => [...(sprints || [])].sort((a, b) => a.startDate.localeCompare(b.startDate));
+const currentSprint = sprints => { const T = todayStr(); const s = sortSprints(sprints); return s.find(x => x.startDate <= T && T <= x.endDate) || s.find(x => x.startDate > T) || s[s.length - 1]; };
+const fmtSlash = s => (s ? `${+s.slice(5, 7)}/${+s.slice(8)}` : '');
 // 過期判定：日期已過、拆分待重排、或排入「已結束週次」卻還沒完成的週待排任務
 const isOverdue = (t, T = todayStr()) => t.status !== 'completed' && (
   (t.assignedDate && t.assignedDate < T) || (t.splitPending && !t.assignedDate) ||
@@ -172,6 +189,8 @@ function defaultSettings() {
     targetExamDate: '2027-08-21',
     dailyCapacityLimit: 7,
     weeklyCapacityLimit: 42,
+    sprints: [],       // 雙週小專案 { id, name, phaseId, startDate, endDate }
+    frozenDates: [],   // 凍結日 'YYYY-MM-DD'
     scratchpadMemo: '',
     subjects: DEFAULT_SUBJECTS.map(s => ({ ...s, id: uid() })),
     phases: defaultPhases(),
@@ -232,7 +251,7 @@ function normalize(d) {
   return {
     tasks,
     drive: Array.isArray(d.drive) ? d.drive : [],
-    settings: { ...base, ...s, subjects: Array.isArray(s.subjects) ? s.subjects : base.subjects, phases },
+    settings: { ...base, ...s, subjects: Array.isArray(s.subjects) ? s.subjects : base.subjects, phases, sprints: Array.isArray(s.sprints) ? s.sprints : [], frozenDates: Array.isArray(s.frozenDates) ? s.frozenDates : [] },
   };
 }
 function loadData() {
@@ -430,6 +449,10 @@ function HomePage({ store, goWeek }) {
   const { phases } = settings;
   const [phaseId, setPhaseId] = useState(() => (currentPhase(phases) || {}).id || '');
   const phase = phases.find(p => p.id === phaseId) || currentPhase(phases);
+  const sprints = settings.sprints || [];
+  const frozen = useMemo(() => frozenSetOf(settings), [settings.frozenDates]);
+  const [sprintId, setSprintId] = useState(() => (currentSprint(sprints) || {}).id || '');
+  const sprint = sprints.find(s => s.id === sprintId) || currentSprint(sprints);
 
   const todays = tasks.filter(t => t.assignedDate === T).sort((a, b) => (a.status === 'completed') - (b.status === 'completed'));
   const doneToday = todays.filter(t => t.status === 'completed');
@@ -437,7 +460,7 @@ function HomePage({ store, goWeek }) {
   const monthTasks = tasks.filter(t => t.assignedMonth === M);
   const monthTotal = sumEst(monthTasks), monthDone = sumEst(monthTasks.filter(t => t.status === 'completed'));
   const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const elapsed = (now.getDate() / daysInMonth) * 100;
+  const elapsed = effElapsedPct(`${M}-01`, lastDayOf(M), frozen, T); // 凍結日不計入已過天數
   const monthPct = pctOf(monthDone, monthTotal);
   const overdueCount = tasks.filter(t => isOverdue(t, T)).length;
   const curWeek = isoWeek(now);
@@ -445,7 +468,7 @@ function HomePage({ store, goWeek }) {
   const weekTotal = sumEst(weekAll), weekDone = sumEst(weekAll.filter(t => t.status === 'completed'));
   const weekPct = pctOf(weekDone, weekTotal);
   const weekDayNo = ((now.getDay() + 6) % 7) + 1; // 週一 = 1 … 週日 = 7
-  const weekElapsed = (weekDayNo / 7) * 100;
+  const weekElapsed = effElapsedPct(ymd(mondayOf(now)), ymd(addDays(mondayOf(now), 6)), frozen, T);
   const dday = Math.ceil((parseYmd(settings.targetExamDate) - parseYmd(T)) / 864e5);
 
   return (
@@ -525,7 +548,8 @@ function HomePage({ store, goWeek }) {
 
       {/* 右：進度 + 備忘錄 */}
       <div className="space-y-5 order-2 lg:order-none">
-        <PhasePanel tasks={tasks} phases={phases} phase={phase} onSelect={setPhaseId} />
+        <SprintPanel tasks={tasks} sprints={sprints} frozen={frozen} sprint={sprint} onSelect={setSprintId} />
+        <PhasePanel tasks={tasks} phases={phases} phase={phase} onSelect={setPhaseId} frozen={frozen} />
         <div className={`${CARD} p-5 space-y-4`}>
           <div>
             <div className="flex justify-between text-sm mb-1.5"><span>今日進度</span><span className="text-sub">{Math.round(pctOf(doneH, total))}%</span></div>
@@ -572,7 +596,54 @@ function ExamModal({ store, onClose }) {
   );
 }
 
-function PhasePanel({ tasks, phases, phase, onSelect }) {
+function SprintPanel({ tasks, sprints, frozen, sprint, onSelect }) {
+  if (!sprint) return (
+    <div className={`${CARD} p-5`}>
+      <div className="text-sm font-medium mb-1">當前雙週小專案進度</div>
+      <div className="text-xs text-sub leading-relaxed">還沒有雙週專案。到「任務總庫 → 🏁 管理雙週專案」建立 14 天一期的小專案，再把任務指派進去。</div>
+    </div>
+  );
+  const T = todayStr();
+  const st = tasks.filter(t => countsInSubject(t) && t.sprintId === sprint.id);
+  const tot = sumEst(st), dn = sumEst(st.filter(t => t.status === 'completed'));
+  const remain = r2(tot - dn); const pct = pctOf(dn, tot);
+  const s0 = sprint.startDate, s1 = sprint.endDate;
+  const notStarted = T < s0, ended = T > s1;
+  const from = notStarted ? s0 : T;
+  const daysLeft = ended ? 0 : effDays(from, s1, frozen);            // 剩餘有效天數（含今天）
+  const frozenLeft = ended ? 0 : Math.max(0, calDays(from, s1) - daysLeft);
+  const elapsed = effElapsedPct(s0, s1, frozen, T);
+  const perDay = daysLeft > 0 ? r2(remain / daysLeft) : null;
+  const behind = !notStarted && tot > 0 && pct + 0.01 < elapsed;
+  return (
+    <div className={`${CARD} p-5`}>
+      <div className="text-[11px] text-sub mb-1">當前雙週小專案</div>
+      <select className={`${INPUT} !text-sm font-medium`} value={sprint.id} onChange={e => onSelect(e.target.value)}>
+        {sortSprints(sprints).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+      </select>
+      <div className="text-[11px] text-sub mt-1 mb-4">{s0.replace(/-/g, '/')} – {fmtSlash(s1)} · 共 {effDays(s0, s1, frozen)} 有效天{notStarted ? ' · 尚未開始' : ended ? ' · 已結束' : ''}</div>
+      <div className="flex justify-between text-sm mb-1.5"><span>專案完成度</span><span className="text-sub">{Math.round(pct)}%</span></div>
+      <ProgressBar pct={pct} marker={elapsed} />
+      <div className="text-[11px] text-sub mt-1 flex justify-between">
+        <span>{fmt1(dn)} / {fmt1(tot)} hr</span>
+        <span className={behind ? 'text-brick' : ''}>時間已過 {Math.round(elapsed)}%{behind ? '・落後' : ''}</span>
+      </div>
+      <div className="grid grid-cols-2 gap-2 mt-4">
+        <div className="rounded-lg bg-paper border border-line px-3 py-2">
+          <div className="text-[11px] text-sub">Sprint 死線 {fmtSlash(s1)}</div>
+          <div className="text-lg font-light mt-0.5">{ended ? <span className="text-brick">已過死線</span> : <>剩 {daysLeft} <span className="text-xs text-sub">有效天</span></>}</div>
+        </div>
+        <div className="rounded-lg bg-paper border border-line px-3 py-2">
+          <div className="text-[11px] text-sub">每日最低應推進</div>
+          <div className="text-lg font-light mt-0.5">{tot === 0 ? <span className="text-sm text-sub">尚無任務</span> : remain <= 0 ? '已完成 ✓' : perDay == null ? <span className="text-brick">{fmt1(remain)} hr 未完成</span> : <>{fmt1(perDay)} <span className="text-xs text-sub">hr/天</span></>}</div>
+        </div>
+      </div>
+      <div className="text-[11px] text-sub mt-2">未完成 {fmt1(remain)} hr{daysLeft > 0 && remain > 0 ? ` ÷ ${daysLeft} 有效天` : ''}{frozenLeft > 0 ? `（已扣除 ${frozenLeft} 個凍結日）` : ''}</div>
+    </div>
+  );
+}
+
+function PhasePanel({ tasks, phases, phase, onSelect, frozen = new Set() }) {
   if (!phase) return (
     <div className={`${CARD} p-5 text-sm text-sub`}>尚未設定階段，請到「任務總庫 → ⚙️ 管理階段」建立。</div>
   );
@@ -582,10 +653,13 @@ function PhasePanel({ tasks, phases, phase, onSelect }) {
   const remain = r2(tot - dn);
   const deadline = lastDayOf(phase.endMonth);
   const startDay = `${phase.startMonth}-01`;
-  const daysLeft = Math.floor((parseYmd(deadline) - parseYmd(T)) / 864e5) + 1; // 含今天
   const notStarted = T < startDay;
-  const span = (parseYmd(deadline) - parseYmd(startDay)) / 864e5 + 1;
-  const elapsed = notStarted ? 0 : Math.min(100, ((parseYmd(T) - parseYmd(startDay)) / 864e5 + 1) / span * 100);
+  const pastDeadline = T > deadline;
+  const from = notStarted ? startDay : T;
+  const daysLeft = pastDeadline ? 0 : effDays(from, deadline, frozen); // 含今天，扣除凍結日
+  const frozenLeft = pastDeadline ? 0 : Math.max(0, calDays(from, deadline) - daysLeft);
+  const span = effDays(startDay, deadline, frozen);
+  const elapsed = effElapsedPct(startDay, deadline, frozen, T);
   const pct = pctOf(dn, tot);
   const perDay = daysLeft > 0 ? r2(remain / (notStarted ? span : daysLeft)) : null;
   return (
@@ -602,14 +676,14 @@ function PhasePanel({ tasks, phases, phase, onSelect }) {
       <div className="grid grid-cols-2 gap-2 mt-4">
         <div className="rounded-lg bg-paper border border-line px-3 py-2">
           <div className="text-[11px] text-sub">階段死線 {deadline.slice(5).replace('-', '/')}</div>
-          <div className="text-lg font-light mt-0.5">{daysLeft > 0 ? (notStarted ? `尚未開始` : <>剩 {daysLeft} 天</>) : <span className="text-brick">已過死線</span>}</div>
+          <div className="text-lg font-light mt-0.5">{pastDeadline ? <span className="text-brick">已過死線</span> : notStarted ? '尚未開始' : <>剩 {daysLeft} <span className="text-xs text-sub">有效天</span></>}</div>
         </div>
         <div className="rounded-lg bg-paper border border-line px-3 py-2">
           <div className="text-[11px] text-sub">每日最低應推進</div>
           <div className="text-lg font-light mt-0.5">{remain <= 0 ? '已完成 ✓' : perDay == null ? <span className="text-brick">{remain} hr 未完成</span> : <>{perDay} <span className="text-xs text-sub">hr/天</span></>}</div>
         </div>
       </div>
-      <div className="text-[11px] text-sub mt-2">未完成 {remain} hr{daysLeft > 0 && remain > 0 ? ` ÷ ${notStarted ? Math.round(span) : daysLeft} 天` : ''}</div>
+      <div className="text-[11px] text-sub mt-2">未完成 {remain} hr{daysLeft > 0 && remain > 0 ? ` ÷ ${daysLeft} 有效天` : ''}{frozenLeft > 0 ? `（已扣除 ${frozenLeft} 個凍結日）` : ''}</div>
     </div>
   );
 }
@@ -854,6 +928,11 @@ function DatabasePage({ store }) {
   const [movePhase, setMovePhase] = useState('');
   const [splitting, setSplitting] = useState(null);
   const [weekMenu, setWeekMenu] = useState(false);
+  const [sprintMgr, setSprintMgr] = useState(false);
+  const [moveSprint, setMoveSprint] = useState('');
+  const sprints = settings.sprints || [];
+  const phaseSprints = sortSprints(sprints.filter(s => s.phaseId === phaseTab));
+  const sprintById = id => sprints.find(s => s.id === id);
 
   const phaseIds = new Set(phases.map(p => p.id));
   const orphanCount = tasks.filter(t => countsInSubject(t) && !phaseIds.has(t.phaseId)).length;
@@ -920,6 +999,7 @@ function DatabasePage({ store }) {
           )}
         </div>
         <button className={`${BTN} self-start`} onClick={() => setPhaseMgr(true)}>⚙️ 管理階段</button>
+        <button className={`${BTN} self-start`} onClick={() => setSprintMgr(true)}>🏁 管理雙週專案</button>
       </div>
 
       {phases.length === 0 && orphanCount === 0 ? (
@@ -953,7 +1033,7 @@ function DatabasePage({ store }) {
       <div className="text-xs text-sub mb-2">顯示 {rows.length} 筆 · 預估共 {sumEst(rows)} hr · 已完成 {sumEst(rows.filter(t => t.status === 'completed'))} hr</div>
 
       <div className={`${CARD} overflow-x-auto thin-scroll`}>
-        <table className="w-full text-sm min-w-[860px]">
+        <table className="w-full text-sm min-w-[1020px]">
           <thead>
             <tr className="text-left text-xs text-sub border-b border-line bg-[#FCFBF9]">
               <th className="p-2.5 w-9"><input type="checkbox" checked={allSel} onChange={() => setSel(allSel ? new Set() : new Set(rows.map(t => t.id)))} /></th>
@@ -962,12 +1042,13 @@ function DatabasePage({ store }) {
               <th className="p-2.5 w-24 font-normal">預估 hr</th>
               <th className="p-2.5 w-20 font-normal">實際 hr</th>
               <th className="p-2.5 w-52 font-normal">備註</th>
+              <th className="p-2.5 w-40 font-normal">雙週專案</th>
               <th className="p-2.5 w-24 font-normal">狀態</th>
               <th className="p-2.5 w-20"></th>
             </tr>
           </thead>
           <tbody>
-            {rows.length === 0 && <tr><td colSpan="8" className="text-center text-sub py-10">沒有符合的任務。點「📊 開啟批次表格編輯」開始建立章節。</td></tr>}
+            {rows.length === 0 && <tr><td colSpan="9" className="text-center text-sub py-10">沒有符合的任務。點「📊 開啟批次表格編輯」開始建立章節。</td></tr>}
             {rows.map(t => {
               const st = statusLabel(t); const c = colorOf(t.category, subjects);
               const cell = 'w-full bg-transparent px-1.5 py-1 rounded outline-none hover:bg-[#F6F3EE] focus:bg-white focus:ring-1 focus:ring-[#D6CEC2]';
@@ -984,6 +1065,12 @@ function DatabasePage({ store }) {
                   <td className="p-1.5"><DurationCell className={cell} value={t.estHours} onCommit={h => store.updateTask(t.id, { estHours: h })} /></td>
                   <td className="p-2.5 text-sub">{t.actualHours ?? '—'}</td>
                   <td className="p-1.5"><input className={cell} value={t.note || ''} placeholder="—" onChange={e => store.updateTask(t.id, { note: e.target.value })} /></td>
+                  <td className="p-1.5">
+                    <select className={`${cell} !px-1 text-xs ${t.sprintId && sprintById(t.sprintId) ? '' : 'text-[#B0A89E]'}`} value={sprintById(t.sprintId) ? t.sprintId : ''} onChange={e => store.updateTask(t.id, { sprintId: e.target.value || undefined })}>
+                      <option value="">—</option>
+                      {sortSprints(sprints.filter(s => s.phaseId === t.phaseId || s.id === t.sprintId)).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                  </td>
                   <td className={`p-2.5 text-xs whitespace-nowrap ${st.cls}`}>{st.text}</td>
                   <td className="p-1.5 whitespace-nowrap">
                     {t.status !== 'completed' && <button className={BTN_GHOST} title="自訂段落切分" onClick={() => setSplitting(t)}>✂️</button>}
@@ -1026,12 +1113,24 @@ function DatabasePage({ store }) {
           <select className={`${INPUT} !w-36`} value={movePhase} onChange={e => {
             const pid = e.target.value; if (!pid) return;
             const p = phases.find(x => x.id === pid);
-            store.updateTasks(selIds, t => ({ phaseId: pid, ...(t.assignedMonth && t.status !== 'completed' && !t.assignedDate && !(p.startMonth <= t.assignedMonth && t.assignedMonth <= p.endMonth) ? { assignedMonth: undefined, status: 'backlog' } : {}) }));
+            store.updateTasks(selIds, t => ({ phaseId: pid, sprintId: undefined, ...(t.assignedMonth && t.status !== 'completed' && !t.assignedDate && !(p.startMonth <= t.assignedMonth && t.assignedMonth <= p.endMonth) ? { assignedMonth: undefined, status: 'backlog' } : {}) }));
             setSel(new Set()); setMovePhase('');
           }}>
             <option value="">↪ 移至階段…</option>
             {phases.filter(p => p.id !== phaseTab).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
+          {activePhase && (
+            <select className={`${INPUT} !w-40`} value={moveSprint} onChange={e => {
+              const v = e.target.value; if (!v) return;
+              store.updateTasks(selIds, { sprintId: v === '__clear__' ? undefined : v });
+              setSel(new Set()); setMoveSprint('');
+            }}>
+              <option value="">🏁 指派雙週專案…</option>
+              {phaseSprints.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              {phaseSprints.length === 0 && <option disabled>（此階段尚無雙週專案）</option>}
+              <option value="__clear__">✕ 清除雙週專案</option>
+            </select>
+          )}
           <button className={BTN} onClick={() => { store.updateTasks(selIds, t => t.status === 'completed' ? {} : { assignedMonth: undefined, assignedDate: undefined, assignedWeek: undefined, status: 'backlog', splitPending: false }); setSel(new Set()); }}>↩ 移回未指派</button>
           <button className={`${BTN} !text-brick`} onClick={() => { if (confirm(`確定刪除 ${selIds.length} 筆任務？此動作無法復原（可從設定的快照還原上一步）。`)) { store.deleteTasks(selIds); setSel(new Set()); } }}>🗑️ 批次刪除</button>
           <button className={BTN_GHOST} title="取消選取" onClick={() => setSel(new Set())}>✕</button>
@@ -1042,6 +1141,7 @@ function DatabasePage({ store }) {
 
       {mgr && <SubjectManager store={store} onClose={() => setMgr(false)} />}
       {phaseMgr && <PhaseManager store={store} onClose={() => setPhaseMgr(false)} />}
+      {sprintMgr && <SprintManager store={store} defaultPhaseId={activePhase?.id} onClose={() => setSprintMgr(false)} />}
       {splitting && <SplitModal store={store} task={splitting} onClose={() => { setSplitting(null); setSel(new Set()); }} />}
     </div>
   );
@@ -1068,7 +1168,7 @@ function SplitModal({ store, task, onClose }) {
     if (!canSubmit) return;
     const month = task.assignedMonth || task.assignedDate?.slice(0, 7);
     const news = parts.map(p => ({
-      id: uid(), phaseId: task.phaseId, category: task.category, subject: task.subject, note: task.note || '',
+      id: uid(), phaseId: task.phaseId, sprintId: task.sprintId, category: task.category, subject: task.subject, note: task.note || '',
       title: p.title.trim(), estHours: parseDurationInput(p.est),
       status: task.assignedWeek ? 'in_week' : month ? 'in_month' : 'backlog', ...(month ? { assignedMonth: month } : {}), ...(task.assignedWeek ? { assignedWeek: task.assignedWeek } : {}),
     }));
@@ -1115,6 +1215,104 @@ function SplitModal({ store, task, onClose }) {
           title={!rowsOk ? '每一段都需要名稱與大於 0 的工時' : !matched && !allowChange ? '已分配總工時需等於原預估工時' : ''}>✓ 確認拆解</button>
       </div>
       <div className="text-[11px] text-sub mt-2">確認後原任務會被刪除，各段落於原位置生成，並沿用原任務的階段、科目、備註與週次／月份池。</div>
+    </Modal>
+  );
+}
+
+/* ---------- 雙週小專案（Sprint）管理 ---------- */
+function SprintManager({ store, defaultPhaseId, onClose }) {
+  const { phases } = store.data.settings; const sprints = store.data.settings.sprints || []; const tasks = store.data.tasks;
+  const fz = frozenSetOf(store.data.settings);
+  const sorted = sortSprints(sprints); const last = sorted[sorted.length - 1];
+  const plus = (d, n) => ymd(addDays(parseYmd(d), n));
+  const initStart = last ? plus(last.endDate, 1) : ymd(mondayOf(new Date()));
+  const [name, setName] = useState('');
+  const [phaseId, setPhaseId] = useState(defaultPhaseId || (phaseOfMonth(phases, initStart.slice(0, 7)) || currentPhase(phases) || {}).id || '');
+  const [start, setStart] = useState(initStart);
+  const [end, setEnd] = useState(plus(initStart, 13));
+  const update = (id, patch) => store.setSettings(s => ({ sprints: (s.sprints || []).map(x => (x.id === id ? { ...x, ...patch } : x)) }));
+  const setDate = (sp, key, v) => {
+    if (!v) return; const next = { ...sp, [key]: v };
+    if (next.startDate > next.endDate) { alert('起始日期不能晚於結束日期'); return; }
+    update(sp.id, { [key]: v });
+  };
+  const del = sp => {
+    const n = tasks.filter(t => t.sprintId === sp.id).length;
+    if (!confirm(`刪除雙週專案「${sp.name}」？${n ? `\n其下 ${n} 筆任務不會被刪除，只會清除專案指派。` : ''}`)) return;
+    store.mutate(d => ({ ...d, tasks: d.tasks.map(t => (t.sprintId === sp.id ? { ...t, sprintId: undefined } : t)), settings: { ...d.settings, sprints: (d.settings.sprints || []).filter(x => x.id !== sp.id) } }));
+  };
+  const cell = 'bg-transparent px-1.5 py-1 rounded outline-none hover:bg-[#F6F3EE] focus:bg-white focus:ring-1 focus:ring-[#D6CEC2]';
+  const T = todayStr();
+  return (
+    <Modal title="🏁 管理雙週專案（Sprint）" onClose={onClose} width="max-w-4xl">
+      <div className="text-xs text-sub mb-3">每個雙週專案隸屬於一個大階段，預設 14 天（起始日 + 13 天），日期可自行修改。點名稱可直接改名；區間內的凍結日會自動從有效天數扣除。</div>
+      <div className="space-y-2">
+        {sorted.map(sp => {
+          const n = tasks.filter(t => t.sprintId === sp.id).length;
+          const now = sp.startDate <= T && T <= sp.endDate;
+          return (
+            <div key={sp.id} className={`flex flex-wrap items-center gap-2 border rounded-lg p-2.5 ${now ? 'border-[#BDB3A6]' : 'border-line'}`}>
+              <Editable value={sp.name} onCommit={v => v.trim() && update(sp.id, { name: v.trim() })} className={`${cell} font-medium flex-1 min-w-[160px]`} />
+              {now && <span className="text-[10px] px-1 rounded bg-[#F3F0EA] text-sub">進行中</span>}
+              <select className={`${INPUT} !w-32 !text-xs`} value={sp.phaseId || ''} onChange={e => update(sp.id, { phaseId: e.target.value })}>
+                {phases.map(p => <option key={p.id} value={p.id}>{phaseShort(p.name)}</option>)}
+              </select>
+              <input type="date" className={`${INPUT} !w-36`} value={sp.startDate} onChange={e => setDate(sp, 'startDate', e.target.value)} />
+              <span className="text-sub text-xs">至</span>
+              <input type="date" className={`${INPUT} !w-36`} value={sp.endDate} onChange={e => setDate(sp, 'endDate', e.target.value)} />
+              <span className="text-[11px] text-sub w-28 text-right">{effDays(sp.startDate, sp.endDate, fz)} 有效天 · {n} 筆</span>
+              <button className={`${BTN_GHOST} hover:!text-brick`} title="刪除雙週專案" onClick={() => del(sp)}>🗑</button>
+            </div>
+          );
+        })}
+        {sorted.length === 0 && <div className="text-sm text-sub text-center py-4">尚無雙週專案</div>}
+      </div>
+      <form className="mt-4 pt-4 border-t border-line flex flex-wrap gap-2 items-end" onSubmit={e => {
+        e.preventDefault(); if (!name.trim() || !start || !end || !phaseId) return;
+        if (start > end) { alert('起始日期不能晚於結束日期'); return; }
+        store.setSettings(s => ({ sprints: [...(s.sprints || []), { id: uid(), name: name.trim(), phaseId, startDate: start, endDate: end }] }));
+        const ns = plus(end, 1); setName(''); setStart(ns); setEnd(plus(ns, 13));
+      }}>
+        <div className="flex-1 min-w-[180px]"><label className={LABEL}>專案名稱</label><input className={INPUT} value={name} onChange={e => setName(e.target.value)} placeholder={`Sprint ${sprints.length + 1}：民總＋債總`} /></div>
+        <div><label className={LABEL}>所屬階段</label><select className={`${INPUT} !w-32`} value={phaseId} onChange={e => setPhaseId(e.target.value)}>{phases.map(p => <option key={p.id} value={p.id}>{phaseShort(p.name)}</option>)}</select></div>
+        <div><label className={LABEL}>起始日期</label><input type="date" className={`${INPUT} !w-36`} value={start} onChange={e => { const v = e.target.value; setStart(v); if (v) setEnd(plus(v, 13)); }} /></div>
+        <div><label className={LABEL}>結束日期（預設 +13 天）</label><input type="date" className={`${INPUT} !w-40`} value={end} onChange={e => setEnd(e.target.value)} /></div>
+        <button className={BTN_PRIMARY} disabled={!name.trim() || !phaseId}>＋ 新增</button>
+      </form>
+      <div className="text-[11px] text-sub mt-2">{start && end && start <= end ? `新專案：${calDays(start, end)} 天，其中有效天 ${effDays(start, end, fz)} 天` : '起始日期不能晚於結束日期'}</div>
+    </Modal>
+  );
+}
+
+/* ---------- 凍結日（工作日／休整日）設定 ---------- */
+function FrozenModal({ store, onClose }) {
+  const list = store.data.settings.frozenDates || [];
+  const [from, setFrom] = useState(todayStr()); const [to, setTo] = useState(todayStr());
+  const datesIn = (a, b) => { const out = []; for (let d = parseYmd(a), e = parseYmd(b); d <= e && out.length < 1000; d = addDays(d, 1)) out.push(ymd(d)); return out; };
+  // 連續日期合併成區間顯示
+  const ranges = [];
+  list.forEach(d => { const last = ranges[ranges.length - 1]; if (last && ymd(addDays(parseYmd(last.to), 1)) === d) last.to = d; else ranges.push({ from: d, to: d }); });
+  const apply = (a, b, on) => store.setSettings(s => { const f = new Set(s.frozenDates || []); datesIn(a, b).forEach(d => (on ? f.add(d) : f.delete(d))); return { frozenDates: [...f].sort() }; });
+  const n = from && to && from <= to ? calDays(from, to) : 0;
+  return (
+    <Modal title="❄️ 凍結日（休整日）設定" onClose={onClose} width="max-w-lg">
+      <div className="text-xs text-sub mb-3 leading-relaxed">凍結日只影響時間與容量計算：當日容量變 0 hr、週安全容量自動扣除、不計入進度落後的已過天數；雙週專案與階段的「剩餘天數／每日最低應推進」也會扣掉。不會自動搬動已排的任務。也可以在「當週排程」每天日期旁的 ❄ 直接切換。</div>
+      <form className="flex flex-wrap items-end gap-2 pb-4 border-b border-line" onSubmit={e => { e.preventDefault(); if (n) apply(from, to, true); }}>
+        <div><label className={LABEL}>起始日期</label><input type="date" className={`${INPUT} !w-40`} value={from} onChange={e => { const v = e.target.value; setFrom(v); if (v && v > to) setTo(v); }} /></div>
+        <div><label className={LABEL}>結束日期</label><input type="date" className={`${INPUT} !w-40`} value={to} min={from} onChange={e => setTo(e.target.value)} /></div>
+        <button className={BTN_PRIMARY} disabled={!n}>❄ 設為凍結（{n} 天）</button>
+        <button type="button" className={BTN} disabled={!n} onClick={() => apply(from, to, false)}>解除此區間</button>
+      </form>
+      <div className="mt-3 space-y-1.5 max-h-64 overflow-y-auto thin-scroll">
+        {ranges.length === 0 && <div className="text-sm text-sub text-center py-4">尚未設定凍結日</div>}
+        {ranges.map(r => (
+          <div key={r.from} className="flex items-center justify-between border border-[#D5E1EA] bg-[#F3F6F9] rounded-lg px-3 py-2 text-sm">
+            <span className="text-[#3F5F7A]">❄ {r.from.replace(/-/g, '/')}{r.to !== r.from ? ` – ${r.to.replace(/-/g, '/')}` : ''} <span className="text-xs text-sub">· {calDays(r.from, r.to)} 天</span></span>
+            <button className={`${BTN_GHOST} hover:!text-brick`} title="解除此區間" onClick={() => apply(r.from, r.to, false)}>🗑</button>
+          </div>
+        ))}
+      </div>
+      <div className="flex justify-end mt-4"><button className={BTN} onClick={onClose}>完成</button></div>
     </Modal>
   );
 }
@@ -1176,11 +1374,14 @@ function PhaseManager({ store, onClose }) {
 }
 
 /* ---------- Excel 試算表批次編輯 ---------- */
-const COLS = ['category', 'subject', 'title', 'est', 'note'];
-const emptyRow = () => ({ category: '', subject: '', title: '', est: '', note: '' });
+const COLS = ['category', 'subject', 'title', 'est', 'note', 'sprint'];
+const emptyRow = () => ({ category: '', subject: '', title: '', est: '', note: '', sprint: '' });
 
 function GridEditor({ store, phase, onClose }) {
   const { subjects } = store.data.settings;
+  const phaseSprints = sortSprints((store.data.settings.sprints || []).filter(s => s.phaseId === phase.id));
+  // 雙週專案欄：空白＝不指派；填名稱需對得上本階段的專案
+  const sprintOf = row => { const v = (row.sprint || '').trim(); if (!v) return null; return phaseSprints.find(s => s.name === v) || false; };
   const cats = categoriesOf(subjects);
   const [rows, setRows] = useState(() => Array.from({ length: 15 }, emptyRow));
   const refs = useRef({});
@@ -1202,7 +1403,7 @@ function GridEditor({ store, phase, onClose }) {
     else next[col] = v;
     return next;
   };
-  const setCell = (r, col, v) => setRows(rs => rs.map((row, i) => (i === r ? (col === 'est' || col === 'title' || col === 'note' ? { ...row, [col]: v } : normalizeCell(row, col, v)) : row)));
+  const setCell = (r, col, v) => setRows(rs => rs.map((row, i) => (i === r ? (col === 'est' || col === 'title' || col === 'note' || col === 'sprint' ? { ...row, [col]: v } : normalizeCell(row, col, v)) : row)));
 
   const onKeyDown = (e, r, c) => {
     if (e.key === 'Enter') {
@@ -1238,12 +1439,12 @@ function GridEditor({ store, phase, onClose }) {
     return { category, subject };
   };
   const filled = rows.filter(r => r.title.trim());
-  const invalid = filled.filter(r => !resolve(r));
+  const invalid = filled.filter(r => !resolve(r) || sprintOf(r) === false);
 
   const commit = () => {
     if (!filled.length) { alert('沒有可寫入的列（章節名稱為空的列會自動忽略）。'); return; }
-    if (invalid.length && !confirm(`有 ${invalid.length} 列的大類／子科無法辨識，將略過這些列。繼續寫入其餘 ${filled.length - invalid.length} 列？`)) return;
-    const news = filled.map(r => { const cs = resolve(r); if (!cs) return null; const est = parseDurationInput(r.est); return { id: uid(), phaseId: phase.id, ...cs, title: r.title.trim(), estHours: est == null ? 1 : est, note: r.note.trim(), status: 'backlog' }; }).filter(Boolean);
+    if (invalid.length && !confirm(`有 ${invalid.length} 列的大類／子科／雙週專案無法辨識，將略過這些列。繼續寫入其餘 ${filled.length - invalid.length} 列？`)) return;
+    const news = filled.map(r => { const cs = resolve(r); if (!cs || sprintOf(r) === false) return null; const est = parseDurationInput(r.est); return { id: uid(), phaseId: phase.id, ...cs, title: r.title.trim(), estHours: est == null ? 1 : est, note: r.note.trim(), sprintId: (sprintOf(r) || {}).id, status: 'backlog' }; }).filter(Boolean);
     store.addTasks(news);
     setRows(Array.from({ length: 15 }, emptyRow));
     onClose();
@@ -1261,9 +1462,10 @@ function GridEditor({ store, phase, onClose }) {
       </div>
       <datalist id="dl-cats">{cats.map(c => <option key={c} value={c} />)}</datalist>
       {cats.map((c, i) => <datalist key={c} id={`dl-sub-${i}`}>{subjects.filter(s => s.category === c).map(s => <option key={s.id} value={s.name} />)}</datalist>)}
+      <datalist id="dl-sprint">{phaseSprints.map(s => <option key={s.id} value={s.name} />)}</datalist>
       <datalist id="dl-sub-all">{subjects.map(s => <option key={s.id} value={s.name}>{s.category}</option>)}</datalist>
       <div className="overflow-auto thin-scroll max-h-[460px] border border-line rounded-md">
-        <table className="w-full min-w-[760px] border-collapse text-sm">
+        <table className="w-full min-w-[940px] border-collapse text-sm">
           <thead className="sticky top-0 bg-[#FCFBF9] z-10">
             <tr className="text-xs text-sub">
               <th className="border border-line w-10 font-normal py-1.5">#</th>
@@ -1272,11 +1474,12 @@ function GridEditor({ store, phase, onClose }) {
               <th className="border border-line font-normal text-left px-2">章節名稱</th>
               <th className="border border-line w-32 font-normal text-left px-2">預估工時</th>
               <th className="border border-line w-56 font-normal text-left px-2">備註</th>
+              <th className="border border-line w-44 font-normal text-left px-2">雙週專案 ▾</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((row, r) => {
-              const bad = row.title.trim() && !resolve(row);
+              const bad = row.title.trim() && (!resolve(row) || sprintOf(row) === false);
               const ci = cats.indexOf(row.category);
               return (
                 <tr key={r} className={bad ? 'bg-brickbg' : ''}>
@@ -1286,13 +1489,13 @@ function GridEditor({ store, phase, onClose }) {
                       <input
                         ref={el => (refs.current[`${r}-${c}`] = el)}
                         className={cellCls}
-                        list={col === 'category' ? 'dl-cats' : col === 'subject' ? (ci >= 0 ? `dl-sub-${ci}` : 'dl-sub-all') : undefined}
+                        list={col === 'category' ? 'dl-cats' : col === 'subject' ? (ci >= 0 ? `dl-sub-${ci}` : 'dl-sub-all') : col === 'sprint' ? 'dl-sprint' : undefined}
                                                 value={row[col]}
                         onChange={e => setCell(r, col, e.target.value)}
                         onBlur={e => (col === 'category' || col === 'subject' || col === 'est') && setRows(rs => rs.map((x, i) => i === r ? normalizeCell(x, col, e.target.value) : x))}
                         onKeyDown={e => onKeyDown(e, r, c)}
                         onPaste={e => onPaste(e, r, c)}
-                        placeholder={r === 0 ? ['民事法', '民法', '債總：給付不能', '例: 1.5 或 45m', '可選'][c] : ''}
+                        placeholder={r === 0 ? ['民事法', '民法', '債總：給付不能', '例: 1.5 或 45m', '可選', phaseSprints[0] ? `可選，如 ${phaseSprints[0].name}` : '可選'][c] : ''}
                       />
                     </td>
                   ))}
@@ -1442,6 +1645,7 @@ function WeekPage({ store }) {
   const T = todayStr();
   const [weekStart, setWeekStart] = useState(() => mondayOf(new Date()));
   const [capOpen, setCapOpen] = useState(false);
+  const [frozenOpen, setFrozenOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [completing, setCompleting] = useState(null);
   const [poolScope, setPoolScope] = useState('week'); // week | all | backlog
@@ -1454,6 +1658,9 @@ function WeekPage({ store }) {
   const defaultMonth = months.includes(T.slice(0, 7)) ? T.slice(0, 7) : months[0];
 
   const curWeek = isoWeek(new Date());
+  const frozen = frozenSetOf(settings);
+  const frozenInWeek = days.filter(d => frozen.has(d)).length;
+  const toggleFrozen = d => store.setSettings(s => { const f = new Set(s.frozenDates || []); f.has(d) ? f.delete(d) : f.add(d); return { frozenDates: [...f].sort() }; });
   const overdue = tasks.filter(t => isOverdue(t, T));
   // 本週待排清單：已指派到這一週、但還沒排到哪一天的任務
   const weekPool = tasks.filter(t => t.status === 'in_week' && !t.assignedDate && t.assignedWeek === weekKey);
@@ -1464,10 +1671,11 @@ function WeekPage({ store }) {
   const weekAll = tasks.filter(t => t.assignedWeek === weekKey);
   const weekTotal = sumEst(weekAll), weekDone = sumEst(weekAll.filter(t => t.status === 'completed'));
   const weekRate = pctOf(weekDone, weekTotal);
-  const cap = settings.weeklyCapacityLimit; const overCap = weekTotal > cap;
+  // 週安全容量：凍結日容量為 0，自動從週容量扣除該日的每日上限
+  const cap = r2(Math.max(0, settings.weeklyCapacityLimit - frozenInWeek * settings.dailyCapacityLimit)); const overCap = weekTotal > cap;
   const isThisWeek = weekKey === curWeek;
   const weekDayNo = ((new Date().getDay() + 6) % 7) + 1;
-  const weekElapsed = isThisWeek ? (weekDayNo / 7) * 100 : weekKey < curWeek ? 100 : 0;
+  const weekElapsed = effElapsedPct(days[0], days[6], frozen, T); // 凍結日不計入已過天數
   const doneWithActual = weekTasks.filter(t => t.status === 'completed' && t.actualHours != null);
   const estDone = sumEst(doneWithActual), actDone = r2(doneWithActual.reduce((s, t) => s + (+t.actualHours || 0), 0));
   const deviation = estDone > 0 ? ((actDone - estDone) / estDone) * 100 : null;
@@ -1493,6 +1701,7 @@ function WeekPage({ store }) {
         <button className={BTN} onClick={() => setWeekStart(w => addDays(w, 7))}>下一週 ›</button>
         <span className="text-sm text-sub ml-1">{weekStart.getFullYear()}/{weekStart.getMonth() + 1}/{weekStart.getDate()} – {end.getMonth() + 1}/{end.getDate()} · {weekKey}</span>
         <div className="flex-1" />
+        <button className={BTN} onClick={() => setFrozenOpen(true)}>❄️ 凍結日</button>
         <button className={BTN} onClick={() => setCapOpen(true)}>⚙️ 容量設定</button>
         <button className={BTN_PRIMARY} onClick={() => setQuickOpen(true)}>＋ 插入今日臨時任務</button>
       </div>
@@ -1515,7 +1724,7 @@ function WeekPage({ store }) {
             <span className={overCap ? 'text-brick' : 'text-sub'}>{fmt1(weekTotal)} / {fmt1(cap)} hr</span>
           </div>
           <ProgressBar pct={pctOf(weekTotal, cap)} color={overCap ? '#8A4A45' : '#2D2B2A'} />
-          <div className={`text-[11px] mt-1 ${overCap ? 'text-brick' : 'text-sub'}`}>{overCap ? `超出安全容量 ${fmt1(weekTotal - cap)} hr` : `尚可排入 ${fmt1(cap - weekTotal)} hr`}</div>
+          <div className={`text-[11px] mt-1 ${overCap ? 'text-brick' : 'text-sub'}`}>{overCap ? `超出安全容量 ${fmt1(weekTotal - cap)} hr` : `尚可排入 ${fmt1(cap - weekTotal)} hr`}{frozenInWeek ? `・已扣除 ${frozenInWeek} 個凍結日` : ''}</div>
         </div>
         <div className="text-xs text-sub md:text-right md:border-l md:border-line md:pl-4">
           <div>預估 vs. 實際（本週已完成）</div>
@@ -1601,17 +1810,23 @@ function WeekPage({ store }) {
             {days.map((d, i) => {
               const list = tasks.filter(t => t.assignedDate === d);
               const load = sumEst(list);
-              const over = load > settings.dailyCapacityLimit;
+              const isFz = frozen.has(d);
+              const dayCap = isFz ? 0 : settings.dailyCapacityLimit; // 凍結日當日容量 0 hr
+              const over = load > dayCap;
               const isToday = d === T;
               return (
-                <DropZone key={d} onDropTask={id => toDay(id, d)} className={`rounded-xl border p-2 min-h-[420px] flex flex-col ${isToday ? 'bg-white border-[#BDB3A6]' : d < T ? 'bg-[#F5F3EF] border-line' : 'bg-white border-line'}`}>
+                <DropZone key={d} onDropTask={id => toDay(id, d)} className={`rounded-xl border p-2 min-h-[420px] flex flex-col ${isFz ? (isToday ? 'bg-[#F3F6F9] border-[#9FB4C6]' : 'bg-[#F3F6F9] border-[#D5E1EA]') : isToday ? 'bg-white border-[#BDB3A6]' : d < T ? 'bg-[#F5F3EF] border-line' : 'bg-white border-line'}`}>
                   <div className="mb-2 px-0.5">
-                    <div className="flex items-baseline justify-between">
+                    <div className="flex items-center justify-between gap-1">
                       <span className={`text-sm ${isToday ? 'font-medium' : ''}`}>週{WEEKDAYS[i]}</span>
-                      <span className="text-xs text-sub">{fmtMD(d)}{isToday ? ' · 今天' : ''}</span>
+                      <span className="flex items-center gap-0.5">
+                        <span className="text-xs text-sub">{fmtMD(d)}{isToday ? ' · 今天' : ''}</span>
+                        <button onClick={() => toggleFrozen(d)} title={isFz ? '解除凍結日' : '設為凍結日（容量 0 hr，不計入落後天數）'}
+                          className={`w-5 h-5 rounded text-[11px] leading-none flex items-center justify-center transition ${isFz ? 'bg-[#E3ECF3] text-[#3F5F7A]' : 'text-sub opacity-30 hover:opacity-100 hover:bg-[#F3F0EA]'}`}>❄</button>
+                      </span>
                     </div>
-                    <div className={`mt-1 text-[11px] inline-block px-1.5 rounded border ${over ? 'bg-brickbg text-[#633333] border-[#EAD5D5]' : 'text-sub border-line'}`}>
-                      {load} / {settings.dailyCapacityLimit} hr{over ? ' 超載' : ''}
+                    <div className={`mt-1 text-[11px] inline-block px-1.5 rounded border ${over ? 'bg-brickbg text-[#633333] border-[#EAD5D5]' : isFz ? 'bg-[#EEF3F7] text-[#3F5F7A] border-[#D5E1EA]' : 'text-sub border-line'}`}>
+                      {isFz ? '❄ 凍結 · ' : ''}{load} / {dayCap} hr{over ? ' 超載' : ''}
                     </div>
                   </div>
                   <div className="space-y-1.5 flex-1">
@@ -1630,6 +1845,7 @@ function WeekPage({ store }) {
       </div>
 
       {capOpen && <CapacityModal store={store} onClose={() => setCapOpen(false)} />}
+      {frozenOpen && <FrozenModal store={store} onClose={() => setFrozenOpen(false)} />}
       {quickOpen && <QuickTaskModal store={store} onClose={() => setQuickOpen(false)} />}
       {completing && <CompleteModal task={completing} store={store} onClose={() => setCompleting(null)} />}
     </div>
@@ -1643,7 +1859,7 @@ function CapacityModal({ store, onClose }) {
     <Modal title="⚙️ 容量設定" onClose={onClose}>
       <form className="space-y-3" onSubmit={e => { e.preventDefault(); const d = parseDurationInput(daily), w = parseDurationInput(weekly); if (!(d > 0) || !(w > 0)) return; store.setSettings({ dailyCapacityLimit: r2(d), weeklyCapacityLimit: r2(w) }); onClose(); }}>
         <div><label className={LABEL}>每日上限（hr）— 超過時欄位標籤轉為磚紅警示</label><DurationInput value={daily} onChange={setDaily} autoFocus /></div>
-        <div><label className={LABEL}>整週安全容量（hr）</label><DurationInput value={weekly} onChange={setWeekly} /></div>
+        <div><label className={LABEL}>整週安全容量（hr）— 遇凍結日自動扣除該日的每日上限</label><DurationInput value={weekly} onChange={setWeekly} /></div>
         <div className="flex justify-end gap-2"><button type="button" className={BTN} onClick={onClose}>取消</button><button className={BTN_PRIMARY}>儲存</button></div>
       </form>
     </Modal>
@@ -1677,6 +1893,7 @@ function SettingsMenu({ store, user, onLogout }) {
   const [open, setOpen] = useState(false);
   const fileRef = useRef();
   const ref = useRef();
+  const [frozenOpen, setFrozenOpen] = useState(false);
   useEffect(() => {
     const h = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
     document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h);
@@ -1696,6 +1913,7 @@ function SettingsMenu({ store, user, onLogout }) {
           )}
           <button className={item} onClick={() => { downloadFile(`law-study-os-backup-${todayStr()}.json`, JSON.stringify(store.data, null, 2)); setOpen(false); }}>⬇ 匯出 JSON 備份</button>
           <button className={item} onClick={() => fileRef.current.click()}>⬆ 匯入還原 JSON</button>
+          <button className={item} onClick={() => { setFrozenOpen(true); setOpen(false); }}>❄️ 凍結日（休整日）設定</button>
           <button className={item} onClick={() => {
             try {
               const b = JSON.parse(localStorage.getItem(store.backupKey) || 'null');
@@ -1709,6 +1927,7 @@ function SettingsMenu({ store, user, onLogout }) {
           {onLogout && <button className={item} onClick={() => { setOpen(false); onLogout(); }}>登出</button>}
         </div>
       )}
+      {frozenOpen && <FrozenModal store={store} onClose={() => setFrozenOpen(false)} />}
       <input ref={fileRef} type="file" accept="application/json,.json" className="hidden" onChange={e => {
         const f = e.target.files?.[0]; e.target.value = ''; if (!f) return;
         const rd = new FileReader();

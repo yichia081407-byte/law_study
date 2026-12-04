@@ -1,0 +1,29 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 管理者：只有這個已驗證的 Google 帳號
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'yichia081407@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    match /users/{uid} {
+      // 本人可讀寫自己的資料；管理者只能讀
+      allow read: if isOwner(uid) || isAdmin();
+      allow create, update: if isOwner(uid);
+      allow delete: if false;
+
+      // 操作紀錄：本人只能新增，不能竄改或刪除；管理者只能讀
+      match /logs/{logId} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow create: if isOwner(uid);
+        allow update, delete: if false;
+      }
+    }
+  }
+}
