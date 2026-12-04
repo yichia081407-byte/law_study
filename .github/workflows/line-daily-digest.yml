@@ -2,8 +2,19 @@ name: LINE 每日讀書摘要
 
 on:
   schedule:
-    - cron: '0 1 * * *'   # UTC 01:00 = 台灣時間每天 09:00（GitHub 排程偶爾會延遲幾分鐘到半小時）
+    - cron: '0 1 * * *'   # UTC 01:00 = 台灣時間 09:00：進度通報（一定會送）
+    - cron: '0 5 * * *'   # UTC 05:00 = 台灣時間 13:00：中午檢核（只有落後才送）
   workflow_dispatch:       # 在 Actions 頁面按「Run workflow」可手動測試
+    inputs:
+      slot:
+        description: '要模擬哪個時段'
+        type: choice
+        options: ['09:00', '13:00']
+        default: '09:00'
+      force:
+        description: '13:00 就算進度正常也照樣送出（測試用）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,11 +37,14 @@ jobs:
       - name: 安裝套件
         run: pip install --quiet -r scripts/requirements.txt
 
-      - name: 產生摘要並推送到 LINE
+      - name: 產生訊息並推送到 LINE
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           FRIEND_UID: ${{ secrets.FRIEND_UID }}
           LINE_MAX_FRIENDS: ${{ vars.LINE_MAX_FRIENDS }}
-        # 程式只會印出成功／失敗與字數，不會把讀書資料印到 log
+          # 排程依觸發的 cron 決定時段；手動執行則用畫面上選的時段（GitHub 排程延遲也不影響訊息上的時間）
+          DIGEST_SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.slot || (github.event.schedule == '0 5 * * *' && '13:00' || '09:00') }}
+          DIGEST_FORCE: ${{ inputs.force }}
+        # 程式只會印出時段、狀態與字數，不會把讀書資料印到 log
         run: python scripts/line_digest.py
