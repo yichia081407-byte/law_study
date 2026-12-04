@@ -267,6 +267,7 @@ function useStore(initial, cacheKey) {
   const backupKey = `${cacheKey}_BACKUP`;
   const [data, setData] = useState(() => initial || loadData());
   const [savedTick, setSavedTick] = useState(0);
+  const [loadTick, setLoadTick] = useState(0); // 匯入／還原整份資料時 +1
   const prev = useRef(null);
   useEffect(() => {
     try {
@@ -280,7 +281,7 @@ function useStore(initial, cacheKey) {
   const api = useMemo(() => {
     const apply = (t, patch) => ({ ...t, ...(typeof patch === 'function' ? patch(t) : patch) });
     return {
-      replaceAll: d => setData(normalize(d)),
+      replaceAll: d => { setData(normalize(d)); setLoadTick(t => t + 1); },
       setRaw: d => setData(d),
       updateTask: (id, patch) => setData(d => ({ ...d, tasks: d.tasks.map(t => (t.id === id ? apply(t, patch) : t)) })),
       updateTasks: (ids, patch) => { const s = new Set(ids); setData(d => ({ ...d, tasks: d.tasks.map(t => (s.has(t.id) ? apply(t, patch) : t)) })); },
@@ -312,7 +313,7 @@ function useStore(initial, cacheKey) {
       }),
     };
   }, []);
-  return { data, savedTick, backupKey, ...api };
+  return { data, savedTick, loadTick, backupKey, ...api };
 }
 
 /* ====================== 共用 UI ====================== */
@@ -785,23 +786,26 @@ const insertUnder = (nodes, parentId, node) => parentId ? mapTree(nodes, n => n.
 
 function DrivePanel({ store }) {
   const drive = store.data.drive;
-  const [collapsed, setCollapsed] = useState({});
+  // 預設全部收合：只記錄使用者手動展開的資料夾 ID（不存 localStorage，重新整理後一律收合）
+  const [openIds, setOpenIds] = useState(() => new Set());
+  useEffect(() => { setOpenIds(new Set()); }, [store.loadTick]); // 匯入備份 JSON 後重新全部收合
+  const toggleOpen = id => setOpenIds(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
   const [importOpen, setImportOpen] = useState(false);
   const [form, setForm] = useState(null); // {mode:'add'|'edit', node?, parentId?}
   const Node = ({ n, depth }) => {
     const hasKids = n.children && n.children.length > 0;
-    const isOpen = !collapsed[n.id];
+    const isOpen = openIds.has(n.id);
     return (
       <div>
         <div className="group flex items-center gap-1 rounded-md hover:bg-[#F6F3EE] pr-1" style={{ paddingLeft: depth * 14 }}>
-          <button className="w-5 h-6 text-[10px] text-sub shrink-0" onClick={() => hasKids && setCollapsed(c => ({ ...c, [n.id]: isOpen }))}>
+          <button className="w-5 h-6 text-[10px] text-sub shrink-0" title={hasKids ? (isOpen ? '收合' : '展開') : undefined} onClick={() => hasKids && toggleOpen(n.id)}>
             {hasKids ? (isOpen ? '▾' : '▸') : ''}
           </button>
           <span className="text-xs shrink-0">{hasKids ? '📁' : n.url ? '🔗' : '📄'}</span>
           {n.url ? (
             <a href={n.url} target="_blank" rel="noopener noreferrer" className="flex-1 min-w-0 truncate text-sm py-1 hover:underline underline-offset-2" title={n.url}>{n.title}</a>
           ) : (
-            <span className="flex-1 min-w-0 truncate text-sm py-1 cursor-default" onClick={() => hasKids && setCollapsed(c => ({ ...c, [n.id]: isOpen }))}>{n.title}</span>
+            <span className="flex-1 min-w-0 truncate text-sm py-1 cursor-default" onClick={() => hasKids && toggleOpen(n.id)}>{n.title}</span>
           )}
           <span className="hidden group-hover:flex items-center">
             <button className="w-6 h-6 text-xs text-sub hover:text-ink" title="在此新增子項目" onClick={() => setForm({ mode: 'add', parentId: n.id })}>＋</button>
@@ -817,6 +821,8 @@ function DrivePanel({ store }) {
     <div className={`${CARD} p-4`}>
       <div className="flex items-center justify-between mb-2">
         <h3 className="text-sm font-medium">Google Drive 快捷目錄</h3>
+        <button className={`text-[11px] px-1.5 py-0.5 rounded border border-line transition ${openIds.size ? 'text-sub hover:text-ink hover:bg-[#F6F3EE]' : 'text-[#C9C2B8] cursor-default'}`}
+          disabled={!openIds.size} title="把所有資料夾收合起來" onClick={() => setOpenIds(new Set())}>⊟ 全部收合</button>
       </div>
       <div className="flex gap-1.5 mb-3">
         <button className={`${BTN} !px-2 !text-xs flex-1`} onClick={() => setImportOpen(true)}>📝 縮排文字批次匯入</button>
