@@ -1,0 +1,36 @@
+name: LINE 每日讀書摘要
+
+on:
+  schedule:
+    - cron: '0 1 * * *'   # UTC 01:00 = 台灣時間每天 09:00（GitHub 排程偶爾會延遲幾分鐘到半小時）
+  workflow_dispatch:       # 在 Actions 頁面按「Run workflow」可手動測試
+
+permissions:
+  contents: read
+
+concurrency:
+  group: line-daily-digest
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安裝套件
+        run: pip install --quiet -r scripts/requirements.txt
+
+      - name: 產生摘要並推送到 LINE
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          FRIEND_UID: ${{ secrets.FRIEND_UID }}
+          LINE_MAX_FRIENDS: ${{ vars.LINE_MAX_FRIENDS }}
+        # 程式只會印出成功／失敗與字數，不會把讀書資料印到 log
+        run: python scripts/line_digest.py
